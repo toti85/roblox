@@ -1,4 +1,4 @@
--- OOLEGEND HUB v0.1 - client-side prototype, no lock/permission bypass.
+-- OOLEGEND HUB v0.2 - client-side prototype, no lock/permission bypass.
 -- Public server ranking is by occupancy/ping, not Brainrot wealth.
 local Players = game:GetService('Players')
 local Http = game:GetService('HttpService')
@@ -17,7 +17,7 @@ end
 local panel=make('Frame',gui,{Size=UDim2.new(0.88,0,0.78,0),Position=UDim2.fromScale(.06,.1),BackgroundColor3=bg,ClipsDescendants=true})
 make('UISizeConstraint',panel,{MaxSize=Vector2.new(530,560),MinSize=Vector2.new(240,48)})
 make('UICorner',panel,{CornerRadius=UDim.new(0,12)})
-local head=make('TextLabel',panel,{Size=UDim2.new(1,-100,0,42),Position=UDim2.fromOffset(10,0),Text='OOLEGEND HUB / v0.1',TextXAlignment=Enum.TextXAlignment.Left,BackgroundTransparency=1,TextColor3=green,TextSize=18,Font=Enum.Font.GothamBold})
+local head=make('TextLabel',panel,{Size=UDim2.new(1,-100,0,42),Position=UDim2.fromOffset(10,0),Text='OOLEGEND HUB / v0.2',TextXAlignment=Enum.TextXAlignment.Left,BackgroundTransparency=1,TextColor3=green,TextSize=18,Font=Enum.Font.GothamBold})
 local function button(parent,txt,sz,pos)
  local b=make('TextButton',parent,{Size=sz,Position=pos or UDim2.new(),Text=txt,BackgroundColor3=Color3.fromRGB(40,48,52),TextColor3=green,TextSize=14,Font=Enum.Font.GothamBold,TextWrapped=true}); make('UICorner',b,{CornerRadius=UDim.new(0,6)}); return b
 end
@@ -117,6 +117,13 @@ row('Interact with nearest shown steal prompt',function()
  if best then interact(best) else msg('No eligible nearby steal prompt. Move closer normally.') end
 end)
 local autoSteal=false; local sb
+local PFS=game:GetService('PathfindingService')
+local travel=false; local tb
+local cooldown=setmetatable({}, {__mode='k'})
+local function characterParts()
+ local ch=p.Character; return ch and ch:FindFirstChild('HumanoidRootPart'), ch and ch:FindFirstChildOfClass('Humanoid')
+end
+tb=row('Auto walk to best target: OFF',function() travel=not travel; tb.Text='Auto walk to best target: '..(travel and 'ON' or 'OFF'); if not travel then local root,h=characterParts(); if h and root then h:MoveTo(root.Position) end end end)
 sb=row('Auto best nearby steal: OFF',function() autoSteal=not autoSteal; sb.Text='Auto best nearby steal: '..(autoSteal and 'ON' or 'OFF') end)
 local function bestVisibleSteal()
  local char=p.Character; local root=char and char:FindFirstChild('HumanoidRootPart'); if not root then return nil end
@@ -139,6 +146,71 @@ local function bestVisibleSteal()
  end
  return best
 end
+-- Search loaded objects and use ordinary navigation only.
+local function promptPosition(prompt)
+ local par=prompt.Parent
+ if not par then return nil end
+ if par:IsA('Attachment') then return par.WorldPosition end
+ if par:IsA('BasePart') then return par.Position end
+ if par:IsA('Model') then return par:GetPivot().Position end
+end
+local function loadedTargets()
+ local root=characterParts(); local out={}
+ if not root then return out end
+ for _,prompt in ipairs(workspace:GetDescendants()) do
+  if prompt:IsA('ProximityPrompt') and prompt.Enabled and prompt.ActionText:lower():find('steal',1,true) and (cooldown[prompt] or 0)<=os.clock() then
+   local pos=promptPosition(prompt)
+   local model=prompt:FindFirstAncestorWhichIsA('Model')
+   if pos and model then
+    local labels={label(prompt)}; local income=nil; local count=0
+    for _,x in ipairs(model:GetDescendants()) do
+     if x:IsA('TextLabel') and x.Visible and x:FindFirstAncestorWhichIsA('BillboardGui') then
+      count=count+1; if count>30 then income=nil; break end
+      table.insert(labels,x.Text)
+      local v=rate(x.Text); if v then income=math.max(income or 0,v) end
+     end
+    end
+    local name=table.concat(labels,' | ')
+    if income and matches(name) then table.insert(out,{prompt=prompt,value=income,name=name,distance=(pos-root.Position).Magnitude}) end
+   end
+  end
+ end
+ table.sort(out,function(a,b) if a.value==b.value then return a.distance<b.distance end return a.value>b.value end)
+ return out
+end
+row('Scan loaded steal targets',function()
+ local list=loadedTargets(); local lines={}
+ for i=1,math.min(20,#list) do local t=list[i]; table.insert(lines,i..'. '..t.name..' | '..math.floor(t.distance)..' studs') end
+ show(#lines>0 and table.concat(lines,'\n') or 'No loaded matching steal targets.')
+ msg('Loaded targets: '..#list..' (not a map-wide guarantee)')
+end)
+local function approach(prompt)
+ local root,h=characterParts()
+ local target=promptPosition(prompt)
+ if not root or not h or not target or h.Health<=0 then return false end
+ local function active() return alive and travel and autoSteal and prompt.Parent and prompt.Enabled and p.Character==h.Parent and h.Health>0 end
+ local function reached()
+  local current=promptPosition(prompt)
+  return active() and current and visible[prompt] and (root.Position-current).Magnitude<=prompt.MaxActivationDistance
+ end
+ if reached() then return true end
+ local path=PFS:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true})
+ local delta=root.Position-target
+ local offset=delta.Magnitude>0.01 and delta.Unit*math.max(1,prompt.MaxActivationDistance*0.5) or Vector3.zero
+ local ok=pcall(function() path:ComputeAsync(root.Position,target+offset) end)
+ if not ok or path.Status~=Enum.PathStatus.Success then return false end
+ local began=os.clock()
+ for _,waypoint in ipairs(path:GetWaypoints()) do
+  if not active() or os.clock()-began>25 or reached() then break end
+  if waypoint.Action==Enum.PathWaypointAction.Jump then h.Jump=true end
+  h:MoveTo(waypoint.Position)
+  local deadline=os.clock()+3
+  repeat task.wait(.1) until not active() or reached() or (root.Position-waypoint.Position).Magnitude<3 or os.clock()>deadline
+  if reached() or (root.Position-waypoint.Position).Magnitude>=3 then break end
+ end
+ if root.Parent and h.Parent then h:MoveTo(root.Position) end
+ return reached()
+end
 row('Clear filter and results',function() filter.Text=''; show('Results cleared.') end)
 local expanded=panel.Size; local hidden=false
 connect(mini.Activated,function() hidden=not hidden; scroll.Visible=not hidden; panel.Size=hidden and UDim2.new(.88,0,0,48) or expanded end)
@@ -150,4 +222,30 @@ connect(UIS.InputEnded,function(i) if i.UserInputType==Enum.UserInputType.MouseB
 task.spawn(function() while alive do if auto then pcall(displayScan,false) end; task.wait(5) end end)
 task.spawn(function() while alive do if opening then for prompt in pairs(visible) do if prompt.Parent and prompt.Enabled and prompt.ActionText:lower()=='open' and matches(label(prompt)) then interact(prompt); break end end end; task.wait(2) end end)
 
-task.spawn(function() while alive do if autoSteal and not interacting then local ok,prompt=pcall(bestVisibleSteal); if ok and prompt then interact(prompt) end end; task.wait(3) end end)
+task.spawn(function()
+ while alive do
+  if autoSteal and not interacting then
+   local ok,err=pcall(function()
+    if travel then
+     local target=loadedTargets()[1]
+     if target then
+      msg('Walking to: '..target.name)
+      if approach(target.prompt) then
+       interact(target.prompt)
+       cooldown[target.prompt]=os.clock()+12
+       msg('Interaction attempted: '..target.name)
+      else
+       cooldown[target.prompt]=os.clock()+20
+       msg('Target unavailable; trying another.')
+      end
+     else msg('No loaded matching steal targets.') end
+    else
+     local prompt=bestVisibleSteal()
+     if prompt then interact(prompt) end
+    end
+   end)
+   if not ok then msg('Auto target error: '..tostring(err)) end
+  end
+  task.wait(3)
+ end
+end)
