@@ -1,4 +1,4 @@
--- OOLEGEND HUB v0.2 - client-side prototype, no lock/permission bypass.
+-- OOLEGEND HUB v0.3 - client-side prototype, no lock/permission bypass.
 -- Public server ranking is by occupancy/ping, not Brainrot wealth.
 local Players = game:GetService('Players')
 local Http = game:GetService('HttpService')
@@ -17,7 +17,7 @@ end
 local panel=make('Frame',gui,{Size=UDim2.new(0.88,0,0.78,0),Position=UDim2.fromScale(.06,.1),BackgroundColor3=bg,ClipsDescendants=true})
 make('UISizeConstraint',panel,{MaxSize=Vector2.new(530,560),MinSize=Vector2.new(240,48)})
 make('UICorner',panel,{CornerRadius=UDim.new(0,12)})
-local head=make('TextLabel',panel,{Size=UDim2.new(1,-100,0,42),Position=UDim2.fromOffset(10,0),Text='OOLEGEND HUB / v0.2',TextXAlignment=Enum.TextXAlignment.Left,BackgroundTransparency=1,TextColor3=green,TextSize=18,Font=Enum.Font.GothamBold})
+local head=make('TextLabel',panel,{Size=UDim2.new(1,-100,0,42),Position=UDim2.fromOffset(10,0),Text='OOLEGEND HUB / v0.3',TextXAlignment=Enum.TextXAlignment.Left,BackgroundTransparency=1,TextColor3=green,TextSize=18,Font=Enum.Font.GothamBold})
 local function button(parent,txt,sz,pos)
  local b=make('TextButton',parent,{Size=sz,Position=pos or UDim2.new(),Text=txt,BackgroundColor3=Color3.fromRGB(40,48,52),TextColor3=green,TextSize=14,Font=Enum.Font.GothamBold,TextWrapped=true}); make('UICorner',b,{CornerRadius=UDim.new(0,6)}); return b
 end
@@ -109,6 +109,7 @@ local function interact(prompt)
  local ok,e=pcall(function() prompt:InputHoldBegin(); task.wait(math.max(0.1,prompt.HoldDuration+0.1)); prompt:InputHoldEnd() end)
  interacting=false
  if not ok then msg('Interaction unavailable: '..tostring(e)) end
+ return ok
 end
 row('Interact with nearest shown steal prompt',function()
  local char=p.Character; local root=char and char:FindFirstChild('HumanoidRootPart'); if not root then return end
@@ -119,9 +120,49 @@ end)
 local autoSteal=false; local sb
 local PFS=game:GetService('PathfindingService')
 local travel=false; local tb
+local autoReturn=false; local returnButton; local savedBase=nil; local savedRoot=nil; local savedJob=nil
 local cooldown=setmetatable({}, {__mode='k'})
 local function characterParts()
  local ch=p.Character; return ch and ch:FindFirstChild('HumanoidRootPart'), ch and ch:FindFirstChildOfClass('Humanoid')
+end
+-- Save the player's actual standing position; never infer ownership from other bases.
+local function returnToBase()
+ local root,h=characterParts()
+ if not savedBase or savedJob~=game.JobId then msg('Stand at your base and save its position first.'); return false end
+ if not root or not h or h.Health<=0 then msg('Character unavailable.'); return false end
+ -- Client-side movement can be rejected by the game server. No remote calls.
+ -- Require a clear straight route; do not pass through walls or barriers.
+ local displacement=savedRoot-root.Position
+ if displacement.Magnitude<1 then return true end
+ local params=RaycastParams.new()
+ params.FilterType=Enum.RaycastFilterType.Exclude
+ params.FilterDescendantsInstances={p.Character}
+ params.RespectCanCollide=true
+ for _,offset in ipairs({Vector3.zero,Vector3.new(0,2,0),Vector3.new(0,-1,0),Vector3.new(1,0,0),Vector3.new(-1,0,0)}) do
+  if workspace:Raycast(root.Position+offset,displacement,params) then msg('Return blocked by an obstacle; walk back normally.'); return false end
+ end
+ local ok,err=pcall(function() p.Character:PivotTo(savedBase) end)
+ if not ok then msg('Teleport error: '..tostring(err)); return false end
+ task.wait(.4)
+ local current=characterParts()
+ if not current or (current.Position-savedRoot).Magnitude>6 then msg('Teleport was not confirmed locally.'); return false end
+ msg('Returned locally; server acceptance is not verified.')
+ return true
+end
+row('Save my base position',function()
+ local root,h=characterParts()
+ if root and h and h.Health>0 then savedBase=p.Character:GetPivot(); savedRoot=root.Position; savedJob=game.JobId; msg('Base position saved for this server.') else msg('Character unavailable.') end
+end)
+row('Teleport to saved base',function() if not interacting then returnToBase() else msg('Wait for interaction to finish.') end end)
+returnButton=row('Auto return after steal attempt: OFF',function()
+ autoReturn=not autoReturn
+ returnButton.Text='Auto return after steal attempt: '..(autoReturn and 'ON' or 'OFF')
+ if autoReturn and not savedBase then msg('Save your base position first.') end
+end)
+local function attemptSteal(prompt)
+ local ok=interact(prompt)
+ if ok and autoReturn and autoSteal and alive then returnToBase() end
+ return ok
 end
 tb=row('Auto walk to best target: OFF',function() travel=not travel; tb.Text='Auto walk to best target: '..(travel and 'ON' or 'OFF'); if not travel then local root,h=characterParts(); if h and root then h:MoveTo(root.Position) end end end)
 sb=row('Auto best nearby steal: OFF',function() autoSteal=not autoSteal; sb.Text='Auto best nearby steal: '..(autoSteal and 'ON' or 'OFF') end)
@@ -231,9 +272,9 @@ task.spawn(function()
      if target then
       msg('Walking to: '..target.name)
       if approach(target.prompt) then
-       interact(target.prompt)
+       local attempted=attemptSteal(target.prompt)
        cooldown[target.prompt]=os.clock()+12
-       msg('Interaction attempted: '..target.name)
+       if not autoReturn then msg(attempted and ('Interaction attempted: '..target.name) or 'Interaction not completed.') end
       else
        cooldown[target.prompt]=os.clock()+20
        msg('Target unavailable; trying another.')
@@ -241,7 +282,7 @@ task.spawn(function()
      else msg('No loaded matching steal targets.') end
     else
      local prompt=bestVisibleSteal()
-     if prompt then interact(prompt) end
+     if prompt then attemptSteal(prompt) end
     end
    end)
    if not ok then msg('Auto target error: '..tostring(err)) end
